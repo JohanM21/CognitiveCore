@@ -62,14 +62,18 @@ def answer(question: str, model, vocab: dict, graph: dict,
     # Step 2: structured facts for those concepts (from the graph)
     facts = retrieve_facts(concepts, graph, max_edges=2)
 
-    # Step 3: augment prompt — graph facts prepended so the transformer
-    # reads them as context before it generates the continuation.
-    # Cap at 4 facts to stay well within the 512-token context window.
+    # Step 3: build the prompt.
+    # The model was trained on academic prose, not Q&A — it generates better
+    # when the prompt ends with a completion-style prefix rather than a question.
+    # We use the first graph fact (the definition) as the completion seed,
+    # with remaining facts as supporting context before it.
     if facts:
-        context_str = ". ".join(facts[:4])
-        prompt = context_str + ". " + question
+        support   = ". ".join(facts[1:4])          # supporting edges as context
+        seed      = facts[0]                        # definition sentence as the start
+        prompt    = (support + ". " if support else "") + seed
     else:
-        prompt = question   # no known concepts — use question directly
+        # No known concepts — fall back to continuing the question directly
+        prompt = question
 
     # Step 4: transformer generates fluent continuation from the augmented prompt.
     # return_new_only=True strips the injected context — we only show what the model added.
@@ -83,6 +87,7 @@ def answer(question: str, model, vocab: dict, graph: dict,
         "question" : question,
         "concepts" : concepts,
         "facts"    : facts,
+        "prompt"   : prompt,    # the exact string passed to the transformer — needed for corrections
         "answer"   : generated,
     }
 

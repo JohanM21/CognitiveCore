@@ -19,7 +19,7 @@ from transformer import CognitiveCoreModel, CONFIG
 from trainer import prepare_data, train, generate
 from continual import (compute_fisher, capture_params, make_buffer,
                        buffer_add, save_checkpoint, load_checkpoint,
-                       train_continual)
+                       train_continual, learn_from_correction)
 from data_pipeline import fetch_abstracts, save_corpus, load_corpus
 from knowledge_graph import (seed_ct_graph, add_node, add_edge,
                               query_node, query_by_rel, neighbors,
@@ -89,6 +89,24 @@ if __name__ == "__main__":
         fisher, old_params = load_checkpoint(model, "checkpoint.pt")
         print("Steps 3 & 4 skipped (already trained).")
 
+        # Reload replay buffer so corrections from past sessions are preserved
+        if os.path.exists("buffer.pt"):
+            buffer = torch.load("buffer.pt", weights_only=False)
+            print(f"Buffer loaded   : {len(buffer['sequences'])} sequences")
+        else:
+            buffer = make_buffer(max_size=200)
+
+        # Repair Fisher if the buffer is too small (e.g., broken by a prior bad update).
+        # Fisher must be computed over the full corpus to properly protect CT knowledge.
+        if len(buffer["sequences"]) < 50:
+            print("Buffer too small — repairing Fisher over corpus sequences...")
+            sequences = prepare_data(corpus, vocab)
+            buffer_add(buffer, sequences)
+            fisher     = compute_fisher(model, buffer["sequences"])
+            old_params = capture_params(model)
+            save_checkpoint(model, fisher, old_params)
+            torch.save(buffer, "buffer.pt")
+
     else:
         # ── STEP 3: TRAINING ─────────────────────────────────────────
         print("\n─── Step 3: Training ───")
@@ -119,6 +137,7 @@ if __name__ == "__main__":
         new_old_params     = capture_params(model)
         buffer_add(buffer, new_sequences)
         save_checkpoint(model, new_fisher, new_old_params)
+        torch.save(buffer, "buffer.pt")   # persist buffer for future correction sessions
 
     # ── GENERATION TEST ──────────────────────────────────────────────
     # Always runs — shows current model quality regardless of load vs train
@@ -159,10 +178,12 @@ if __name__ == "__main__":
     print(f"  Incoming    : {[(e['src'], e['rel']) for e in node['edges_in']]}")
     print(f"  Neighbors   : {neighbors(graph, 'functor')}")
 
-    # ── STEP 6: AGENT INTERFACE ───────────────────────────────────────
+    # ── STEP 6: AGENT INTERFACE + CORRECTION LOOP ────────────────────
     # Combines graph retrieval (hard facts) with transformer generation (fluent text).
-    # Graph facts are injected into the prompt so the model reads them as context.
+    # After each answer, you can type a correction — the model trains on it immediately
+    # using EWC so it learns without forgetting earlier CT knowledge.
     print("\n─── Step 6: Agent Interface ───")
+    print("(After each answer, type a correction or press Enter to skip)\n")
 
     test_queries = [
         "what is a functor?",
@@ -171,9 +192,29 @@ if __name__ == "__main__":
         "explain natural transformation",
     ]
 
+    corrections_made = 0
     for q in test_queries:
         result = answer(q, model, vocab, graph, max_tokens=30, temperature=0.8)
         print_answer(result)
+        fix = input("  Correction (or Enter to skip): ").strip()
+        if fix:
+            # Use result["prompt"] — the graph-augmented prompt the transformer actually saw.
+            # Training on the raw question would create a mismatch since the agent
+            # never passes the raw question to the transformer.
+            learn_from_correction(model, vocab, result["prompt"], fix, fisher, old_params, buffer, steps=50)
+            corrections_made += 1
+
+    # After all corrections: rebuild Fisher over the full corpus so CT knowledge stays protected.
+    # Using only the correction sequences for Fisher would weaken protection of the original training.
+    if corrections_made > 0:
+        print(f"\n{corrections_made} correction(s) applied — updating model...")
+        corpus_sequences = prepare_data(corpus, vocab)
+        buffer_add(buffer, corpus_sequences)    # repopulate buffer with corpus + corrections
+        fisher     = compute_fisher(model, buffer["sequences"])
+        old_params = capture_params(model)
+        save_checkpoint(model, fisher, old_params)
+        torch.save(buffer, "buffer.pt")
+        print("Model updated. Run again to see if corrections improved the answers.")
 
 
 

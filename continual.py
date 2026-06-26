@@ -177,3 +177,45 @@ def train_continual(model, new_sequences: list[list[int]],
             print(f"  Epoch {epoch+1:4d}/{epochs}  "
                   f"task: {total_task/n:.4f}  "
                   f"ewc: {total_ewc/n:.4f}")
+
+
+# ── ONLINE CORRECTION ─────────────────────────────────────────────────
+
+def learn_from_correction(model, vocab, prompt: str, correction: str,
+                           fisher: dict, old_params: dict, buffer: dict,
+                           steps: int = 30, lr: float = 5e-4, lam: float = 500) -> None:
+    # Online learning from a single (prompt, correction) pair.
+    # Trains directly on the pair with EWC protection — fast enough to use
+    # interactively after each bad agent answer, without touching the full buffer.
+    # Higher lr than continual training because we want this specific correction
+    # to actually stick, but EWC prevents it from overwriting general CT knowledge.
+    from tokenizer import encode
+
+    full_text = prompt.strip() + " " + correction.strip()
+    ids = encode(full_text, vocab, add_bos=True, add_eos=True)
+    if len(ids) < 2:
+        print("  Correction too short — skipping.")
+        return
+
+    optimizer = AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+    use_ewc   = fisher is not None and len(fisher) > 0
+    model.train()
+
+    x = torch.tensor([ids[:-1]])
+    y = torch.tensor([ids[1:]])
+
+    task_loss = torch.tensor(0.0)
+    for _ in range(steps):
+        logits    = model(x)
+        task_loss = F.cross_entropy(logits.view(-1, logits.size(-1)), y.view(-1))
+        ewc_loss  = ewc_penalty(model, fisher, old_params, lam) if use_ewc \
+                    else torch.tensor(0.0)
+
+        optimizer.zero_grad()
+        (task_loss + ewc_loss).backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+
+    # Add corrected pair to replay buffer so future training reinforces it
+    buffer_add(buffer, [ids])
+    print(f"  Learned correction ({steps} steps, final loss: {task_loss.item():.4f})")
